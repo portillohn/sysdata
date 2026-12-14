@@ -1,0 +1,197 @@
+#!/bin/bash
+# sysdata: see what is inside macOS "System Data" (and other hidden space).
+# Read-only. It never deletes, moves or changes anything.
+# MIT License. https://github.com/portillohn/sysdata
+
+VERSION="1.0.0"
+
+usage() {
+  cat <<'EOF'
+sysdata: see what is inside macOS "System Data" and other hidden space.
+
+Usage: sysdata [--no-color] [--all] [--help] [--version]
+
+  --all       also show items smaller than 100 MB
+  --no-color  plain output (also when NO_COLOR is set or output is not a terminal)
+
+sysdata only reads sizes. It never deletes, moves or changes anything.
+Some folders (iPhone backups, Mail, Messages, Trash) are protected by macOS:
+to measure them, give your terminal app Full Disk Access in
+System Settings > Privacy & Security > Full Disk Access.
+EOF
+}
+
+SHOW_ALL=0
+COLOR=1
+[ -t 1 ] || COLOR=0
+[ -n "$NO_COLOR" ] && COLOR=0
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "sysdata $VERSION"; exit 0 ;;
+    --all) SHOW_ALL=1 ;;
+    --no-color) COLOR=0 ;;
+    *) echo "Unknown option: $a" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "sysdata only works on macOS." >&2
+  exit 1
+fi
+
+if [ "$COLOR" = 1 ]; then
+  B=$'\033[1m'; D=$'\033[2m'; Y=$'\033[33m'; R=$'\033[0m'
+else
+  B=""; D=""; Y=""; R=""
+fi
+
+H="$HOME"
+LIB="$H/Library"
+TMP="$(mktemp -t sysdata)" || exit 1
+
+# size_kb PATH... : prints total KB (0 if missing). Marks protected paths.
+ERR="$(mktemp -t sysdata-err)" || exit 1
+trap 'rm -f "$TMP" "$ERR" "$ERR.protected"' EXIT
+
+tilde() { case "$1" in "$H"*) printf '~%s' "${1#"$H"}" ;; *) printf '%s' "$1" ;; esac; }
+
+# size_kb PATH... : prints total KB (0 if missing). Notes protected paths.
+size_kb() {
+  local total=0 p kb
+  for p in "$@"; do
+    [ -e "$p" ] || continue
+    kb="$(du -sk "$p" 2>"$ERR" | awk '{s+=$1} END {print s+0}')"
+    if grep -q "Operation not permitted" "$ERR"; then
+      echo "$p" >> "$ERR.protected"
+    fi
+    total=$((total + kb))
+  done
+  echo "$total"
+}
+
+human() {
+  awk -v k="$1" 'BEGIN {
+    if (k >= 1048576) printf "%.1f GB", k/1048576;
+    else if (k >= 1024) printf "%.0f MB", k/1024;
+    else printf "%d KB", k }'
+}
+
+# add KB "Name" "path shown" "how to clean"
+add() {
+  [ "$1" -gt 0 ] || return 0
+  if [ "$SHOW_ALL" = 0 ] && [ "$1" -lt 102400 ]; then return 0; fi
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$TMP"
+}
+
+echo "${B}sysdata $VERSION${R} ${D}(read-only: nothing is deleted)${R}"
+echo "${D}Measuring… this can take a minute on a full disk.${R}"
+echo
+
+# --- Developer tools --------------------------------------------------------
+DD=$(size_kb "$LIB/Developer/Xcode/DerivedData")
+add "$DD" "Xcode DerivedData" "~/Library/Developer/Xcode/DerivedData" "Safe to delete with Xcode closed; rebuilt on next build."
+DS=$(size_kb "$LIB/Developer/Xcode/iOS DeviceSupport" "$LIB/Developer/Xcode/watchOS DeviceSupport")
+add "$DS" "Xcode device support" "~/Library/Developer/Xcode/*DeviceSupport" "Delete folders for iOS versions you no longer debug."
+AR=$(size_kb "$LIB/Developer/Xcode/Archives")
+add "$AR" "Xcode archives" "~/Library/Developer/Xcode/Archives" "Old App Store builds. Keep the ones you need for crash logs."
+SIM=$(size_kb "$LIB/Developer/CoreSimulator/Devices")
+add "$SIM" "iOS simulators" "~/Library/Developer/CoreSimulator/Devices" "xcrun simctl delete unavailable"
+SIMC=$(size_kb "$LIB/Developer/CoreSimulator/Caches")
+add "$SIMC" "Simulator caches" "~/Library/Developer/CoreSimulator/Caches" "Safe to delete with Xcode and simulators closed."
+
+DOCKER_RAW=""
+for f in "$LIB"/Containers/com.docker.docker/Data/vms/*/data/Docker.raw; do
+  [ -e "$f" ] && DOCKER_RAW="$f"
+done
+if [ -n "$DOCKER_RAW" ]; then
+  DK=$(size_kb "$DOCKER_RAW")
+  add "$DK" "Docker disk image" "$(tilde "$DOCKER_RAW")" "docker system df, then docker system prune (read what it removes first)."
+fi
+
+AVD=$(size_kb "$H/.android/avd")
+add "$AVD" "Android emulators" "~/.android/avd" "Delete unused devices in Android Studio > Device Manager."
+SDK=$(size_kb "$LIB/Android/sdk")
+add "$SDK" "Android SDK" "~/Library/Android/sdk" "Remove old platforms and system images in the SDK Manager."
+GR=$(size_kb "$H/.gradle/caches")
+add "$GR" "Gradle caches" "~/.gradle/caches" "Safe to delete; Gradle downloads what it needs again."
+NPM=$(size_kb "$H/.npm/_cacache")
+add "$NPM" "npm cache" "~/.npm/_cacache" "npm cache clean --force"
+PNPM=$(size_kb "$LIB/pnpm/store")
+add "$PNPM" "pnpm store" "~/Library/pnpm/store" "pnpm store prune"
+PUB=$(size_kb "$H/.pub-cache")
+add "$PUB" "Flutter/Dart packages" "~/.pub-cache" "dart pub cache clean"
+UV=$(size_kb "$H/.cache/uv")
+add "$UV" "uv cache (Python)" "~/.cache/uv" "uv cache clean"
+CONDA=$(size_kb "$H/miniconda3/pkgs" "$H/anaconda3/pkgs" "$H/miniforge3/pkgs")
+add "$CONDA" "Conda package cache" "~/*conda3/pkgs" "conda clean --all"
+
+# --- Caches inside ~/Library/Caches (measured separately, then the rest) -----
+C_TOTAL=$(size_kb "$LIB/Caches")
+BREW=$(size_kb "$LIB/Caches/Homebrew")
+add "$BREW" "Homebrew downloads" "~/Library/Caches/Homebrew" "brew cleanup --prune=all"
+YARN=$(size_kb "$LIB/Caches/Yarn")
+add "$YARN" "Yarn cache" "~/Library/Caches/Yarn" "yarn cache clean"
+PIP=$(size_kb "$LIB/Caches/pip")
+add "$PIP" "pip cache" "~/Library/Caches/pip" "pip cache purge"
+PODS=$(size_kb "$LIB/Caches/CocoaPods")
+add "$PODS" "CocoaPods cache" "~/Library/Caches/CocoaPods" "pod cache clean --all"
+SPM=$(size_kb "$LIB/Caches/org.swift.swiftpm")
+add "$SPM" "Swift Package Manager cache" "~/Library/Caches/org.swift.swiftpm" "Safe to delete; packages are fetched again."
+OTHER=$((C_TOTAL - BREW - YARN - PIP - PODS - SPM))
+[ "$OTHER" -lt 0 ] && OTHER=0
+add "$OTHER" "Other app caches" "~/Library/Caches" "Mostly safe with apps closed; they are rebuilt. Don't delete the folder itself."
+
+# --- Everyday items ---------------------------------------------------------
+LOGS=$(size_kb "$LIB/Logs")
+add "$LOGS" "Logs" "~/Library/Logs" "Old logs are safe to delete."
+BK=$(size_kb "$LIB/Application Support/MobileSync/Backup")
+add "$BK" "iPhone/iPad backups" "~/Library/Application Support/MobileSync/Backup" "Finder > your device > Manage Backups."
+IPSW=$(size_kb "$LIB/iTunes/iPhone Software Updates" "$LIB/iTunes/iPad Software Updates")
+add "$IPSW" "Old iOS update files" "~/Library/iTunes/*Software Updates" "Safe to delete; downloaded again if needed."
+MAILD=$(size_kb "$LIB/Containers/com.apple.mail/Data/Library/Mail Downloads")
+add "$MAILD" "Mail attachments opened" "~/Library/Containers/com.apple.mail/…/Mail Downloads" "Copies of attachments you opened; the originals stay in Mail."
+MSG=$(size_kb "$LIB/Messages/Attachments")
+add "$MSG" "Messages attachments" "~/Library/Messages/Attachments" "Delete big ones in Settings > General > Storage > Messages."
+TRASH=$(size_kb "$H/.Trash")
+add "$TRASH" "Trash" "~/.Trash" "Empty the Trash."
+
+INST=0
+for app in /Applications/Install\ macOS*.app; do
+  [ -e "$app" ] && INST=$((INST + $(size_kb "$app")))
+done
+add "$INST" "macOS installers" "/Applications/Install macOS…" "Delete unless you need a USB installer."
+
+# --- Print -------------------------------------------------------------------
+if [ ! -s "$TMP" ]; then
+  echo "Nothing large found in the usual places."
+else
+  printf "${B}%10s  %-28s %s${R}\n" "SIZE" "WHAT" "HOW TO CLEAN"
+  sort -t $'\t' -k1,1nr "$TMP" | while IFS=$'\t' read -r kb name path tip; do
+    printf "%10s  ${B}%-28s${R} %s\n" "$(human "$kb")" "$name" "$tip"
+    printf "%10s  ${D}%s${R}\n" "" "$path"
+  done
+  TOTAL=$(awk -F'\t' '{s+=$1} END {print s+0}' "$TMP")
+  echo
+  echo "${B}Total shown: $(human "$TOTAL")${R}"
+fi
+
+SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c "com.apple")
+if [ "$SNAPS" -gt 0 ]; then
+  echo
+  echo "${Y}Time Machine local snapshots: $SNAPS${R}"
+  echo "  macOS counts them as System Data and deletes them when it needs space."
+  echo "  List: tmutil listlocalsnapshots /   (macOS does not report their size)"
+fi
+
+if [ -s "$ERR.protected" ]; then
+  echo
+  echo "${Y}Not fully measured (macOS protects some of their contents):${R}"
+  sort -u "$ERR.protected" | while read -r p; do echo "  - $(tilde "$p")"; done
+  echo "  Give your terminal Full Disk Access to include them:"
+  echo "  System Settings > Privacy & Security > Full Disk Access."
+fi
+
+echo
+echo "${D}sysdata only reads. Before deleting anything, make sure you have a backup.${R}"
+echo "${D}Guides for each item: https://revivomac.com/guides/${R}"
